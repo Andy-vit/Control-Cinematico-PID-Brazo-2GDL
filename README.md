@@ -14,6 +14,8 @@ Este repositorio contiene el desarrollo del software de control para un brazo ro
 * **Microcontrolador:** Esp-32
 * **Actuadores:** Motores DC con Encoders Diferenciales.
 * **Entorno de Desarrollo:** Arduino IDE.
+  <img width="514" height="734" alt="brazo_rob" src="https://github.com/user-attachments/assets/37f4fd91-f300-4901-91de-bc3da2ff053a" />
+
 
 ## Demostración
 https://github.com/user-attachments/assets/f01f0348-f543-465d-96fe-2cdac54cb981
