@@ -1,0 +1,23 @@
+function [q1, q2] = CinematicaInversa(x, y)
+    % Longitudes de los eslabones (EN METROS)
+    L1 = 0.14; % Ajusta a tu medida real
+    L2 = 0.14; % Ajusta a tu medida real
+
+    % 1. Calcular q2 (Codo)
+    % "Codo abajo" (solución negativa del seno suele ser más estable para dibujar)
+    cos_q2 = (x^2 + y^2 - L1^2 - L2^2) / (2 * L1 * L2);
+
+    % Protección contra errores matemáticos (si el punto está lejos)
+if cos_q2 > 1
+    cos_q2 = 1; % Si se pasa, lo forzamos al límite
+elseif cos_q2 < -1
+    cos_q2 = -1;
+end
+
+    q2 = -acos(cos_q2); % El menos es para configuración codo abajo/izquierda
+
+    % 2. Calcular q1 (Hombro)
+    k1 = L1 + L2 * cos(q2);
+    k2 = L2 * sin(q2);
+    q1 = atan2(y, x) - atan2(k2, k1);
+end
