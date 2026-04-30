@@ -1,0 +1,306 @@
+#include <Arduino.h>
+#include <math.h>
+
+// ==========================================
+// >>> AJUSTE FÍSICO DE LOS LÍMITES <<<
+// ==========================================
+
+// CODO: Rango ampliado (-10 a 190)
+// Esto corrige la geometría si los switches no están a 0 y 180 exactos.
+float REF_C_0   = -10.0;   // El switch cerrado está "más atrás" del 0 real
+float REF_C_180 = 190.0;   // El switch abierto está "más allá" del 180 real
+
+// HOMBRO: (Mantenemos 0 a 180 por ahora, ajusta si es necesario)
+float REF_H_180 = 180.0; 
+float REF_H_0   = 0.0;
+
+// ==========================================
+// CONFIGURACIÓN DE FIGURAS
+// ==========================================
+float CENTRO_X = 0.00; 
+float CENTRO_Y = 0.20; 
+
+float LADO_CUADRADO  = 0.04; 
+float RADIO_INFINITO = 0.04; 
+float RADIO_ESTRELLA = 0.04; 
+float RADIO_ROSA     = 0.03; 
+float RADIO_CIRCULO  = 0.04; 
+int K_ROSA = 2; 
+
+float VELOCIDAD = 0.3; 
+
+// OFFSETS (Intenta dejarlos en 0 primero con los nuevos límites)
+float OFFSET_HOMBRO = 0.0; 
+float OFFSET_CODO   = 0.0; 
+
+// ==========================================
+// PID ALTA VELOCIDAD
+// ==========================================
+float Kp1 = 65.0; float Ki1 = 0.2; float Kd1 = 25.0; // Hombro
+float Kp2 = 45.0; float Ki2 = 0.2; float Kd2 = 15.0; // Codo
+float MARGEN_ERROR = 0.3; 
+
+// ==========================================
+// HARDWARE
+// ==========================================
+const float PPR = 113000.0; 
+int DIR_HOMBRO = 1; int DIR_CODO = -1;  
+bool INV_ENC_H = false; bool INV_ENC_C = false;
+const float L1 = 0.14; const float L2 = 0.14;
+
+const int ENA = 12; const int IN1 = 27; const int IN2 = 14; 
+const int ENB = 26; const int IN3 = 25; const int IN4 = 33; 
+const int FC_HOM_1 = 22; const int FC_HOM_2 = 23;
+const int FC_COD_1 = 21; const int FC_COD_2 = 5;
+const int ENC1_A = 16;   const int ENC1_B = 17;
+const int ENC2_A = 18;   const int ENC2_B = 19;
+
+volatile long pulsos1 = 0; volatile long pulsos2 = 0;
+float target_q1 = 0, target_q2 = 0;
+float error_prev1 = 0, integral1 = 0;
+float error_prev2 = 0, integral2 = 0;
+
+unsigned long t_pid = 0;
+unsigned long t_timer = 0;
+bool motorActivado = false; 
+unsigned long t_inicio_dibujo = 0;
+
+enum Estado { 
+  INICIO, H_BUSCA_180, H_REBOTE, H_BUSCA_0, C_BUSCA_0, C_REBOTE, C_BUSCA_180, 
+  ESPERANDO_COMANDO, MOVIENDO, 
+  PREPARANDO_FIGURA,
+  DIBUJANDO_CUADRADO, DIBUJANDO_INFINITO, DIBUJANDO_ESTRELLA, DIBUJANDO_ROSA, DIBUJANDO_CIRCULO
+};
+Estado estadoActual = INICIO;
+Estado figuraPendiente = ESPERANDO_COMANDO;
+
+// ==========================================
+// FUNCIONES BASE
+// ==========================================
+void IRAM_ATTR isrHombro() {
+  int a = digitalRead(ENC1_A); int b = digitalRead(ENC1_B);
+  if (a == b) pulsos1++; else pulsos1--;
+}
+void IRAM_ATTR isrCodo() {
+  int a = digitalRead(ENC2_A); int b = digitalRead(ENC2_B);
+  if (a == b) pulsos2++; else pulsos2--;
+}
+
+float leerGrados(int id) {
+  long p = (id == 1) ? pulsos1 : pulsos2;
+  bool inv = (id == 1) ? INV_ENC_H : INV_ENC_C;
+  if (inv) p = -p;
+  float grados = (p / PPR) * 360.0;
+  if (id == 1) return grados + OFFSET_HOMBRO; 
+  else return grados + OFFSET_CODO;
+}
+
+void setGrados(int id, float grados) {
+  float grados_reales = grados;
+  if (id == 1) grados_reales = grados - OFFSET_HOMBRO;
+  else grados_reales = grados - OFFSET_CODO;
+  
+  long p = (long)((grados_reales / 360.0) * PPR);
+  bool inv = (id == 1) ? INV_ENC_H : INV_ENC_C;
+  noInterrupts();
+  if (id == 1) pulsos1 = inv ? -p : p;
+  else         pulsos2 = inv ? -p : p;
+  interrupts();
+}
+
+void mover(int id, int dir, int pwm) {
+  int pIN1 = (id==1)? IN1 : IN3; int pIN2 = (id==1)? IN2 : IN4; int pENA = (id==1)? ENA : ENB;
+  if (dir == 0) { digitalWrite(pIN1, LOW); digitalWrite(pIN2, LOW); ledcWrite(pENA, 0); } 
+  else if (dir == 1) { digitalWrite(pIN1, HIGH); digitalWrite(pIN2, LOW); ledcWrite(pENA, pwm); } 
+  else { digitalWrite(pIN1, LOW); digitalWrite(pIN2, HIGH); ledcWrite(pENA, pwm); }
+}
+
+bool ik(float x, float y, float &q1_out, float &q2_out) {
+  float dist = sqrt(x*x + y*y);
+  if (dist > (L1 + L2) + 0.005 || dist < 0.01) return false;
+
+  float cos_g = (L1*L1 + L2*L2 - dist*dist) / (2 * L1 * L2);
+  float cos_a = (L1*L1 + dist*dist - L2*L2) / (2 * L1 * dist);
+  if(cos_g > 1) cos_g=1; if(cos_g < -1) cos_g=-1;
+  if(cos_a > 1) cos_a=1; if(cos_a < -1) cos_a=-1;
+
+  q1_out = (atan2(y, x) - acos(cos_a)) * 57.296;
+  q2_out = 270.0 - (acos(cos_g) * 57.296);
+  return true;
+}
+
+void ejecutarPID() {
+  if (millis() - t_pid < 5) return; 
+  t_pid = millis();
+
+  for(int id=1; id<=2; id++) {
+    float kp_act = (id==1) ? Kp1 : Kp2;
+    float ki_act = (id==1) ? Ki1 : Ki2;
+    float kd_act = (id==1) ? Kd1 : Kd2;
+
+    float target = (id==1)? target_q1 : target_q2;
+    float actual = leerGrados(id);
+    float error = target - actual;
+    
+    float *prev  = (id==1)? &error_prev1 : &error_prev2;
+    float *integ = (id==1)? &integral1 : &integral2;
+
+    *integ += error * 0.005; 
+    if (*integ > 10.0) *integ = 10.0; if (*integ < -10.0) *integ = -10.0;
+
+    float D = (error - *prev) / 0.005; 
+    *prev = error; 
+    
+    float out = (error * kp_act) + (*integ * ki_act) + (D * kd_act);
+    
+    int pwm = map(abs(out), 0, 100, 0, 200); if (pwm > 200) pwm = 200;
+    int fuerzaMin = (id==1) ? 75 : 65; 
+    if (pwm < fuerzaMin && abs(error) > MARGEN_ERROR) pwm = fuerzaMin; 
+    
+    if (abs(error) < MARGEN_ERROR) mover(id, 0, 0); 
+    else mover(id, out > 0 ? 1 : -1, pwm);
+  }
+}
+
+bool revisarStop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 's' || c == 'S') { Serial.println(">>> STOP <<<"); return true; }
+  }
+  return false;
+}
+
+// ==========================================
+// SETUP & LOOP
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  ledcAttach(ENA, 5000, 8); ledcAttach(ENB, 5000, 8);
+  pinMode(FC_HOM_1, INPUT_PULLUP); pinMode(FC_HOM_2, INPUT_PULLUP);
+  pinMode(FC_COD_1, INPUT_PULLUP); pinMode(FC_COD_2, INPUT_PULLUP);
+  pinMode(ENC1_A, INPUT_PULLUP); pinMode(ENC1_B, INPUT_PULLUP);
+  pinMode(ENC2_A, INPUT_PULLUP); pinMode(ENC2_B, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC1_A), isrHombro, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC2_A), isrCodo, RISING);
+
+  Serial.println(">>> ROBOT V10 - RANGO CODO AJUSTADO (-10 a 190) <<<");
+  delay(1500);
+  if (digitalRead(FC_HOM_1) == LOW || digitalRead(FC_HOM_2) == LOW) {
+    mover(1, -DIR_HOMBRO, 150); delay(1000); mover(1,0,0);
+  }
+  estadoActual = H_BUSCA_180;
+}
+
+void loop() {
+  bool sw_h = (digitalRead(FC_HOM_1)==LOW || digitalRead(FC_HOM_2)==LOW);
+  bool sw_c = (digitalRead(FC_COD_1)==LOW || digitalRead(FC_COD_2)==LOW);
+
+  switch (estadoActual) {
+    // --- CALIBRACIÓN ---
+    case H_BUSCA_180:
+      if(!motorActivado){ mover(1, DIR_HOMBRO, 200); motorActivado=true; }
+      if(sw_h){ mover(1,0,0); setGrados(1, REF_H_180); motorActivado=false; t_timer=millis(); estadoActual=H_REBOTE; } break;
+    case H_REBOTE:
+      if(!motorActivado){ mover(1, -DIR_HOMBRO, 200); motorActivado=true; }
+      if(millis()-t_timer>800){ motorActivado=false; estadoActual=H_BUSCA_0; } break;
+    case H_BUSCA_0:
+      if(!motorActivado){ mover(1, -DIR_HOMBRO, 200); motorActivado=true; }
+      if(sw_h){ mover(1,0,0); setGrados(1, REF_H_0); motorActivado=false; delay(500); estadoActual=C_BUSCA_0; } break;
+      
+    // --- AQUÍ SE APLICA EL CAMBIO DE RANGO DEL CODO ---
+    case C_BUSCA_0:
+      if(!motorActivado){ mover(2, DIR_CODO, 200); motorActivado=true; }
+      if(sw_c){ 
+        mover(2,0,0); 
+        setGrados(2, REF_C_0); // SE SETEA A -10.0
+        motorActivado=false; t_timer=millis(); estadoActual=C_REBOTE; 
+      } break;
+    case C_REBOTE:
+      if(!motorActivado){ mover(2, -DIR_CODO, 200); motorActivado=true; }
+      if(millis()-t_timer>800){ motorActivado=false; estadoActual=C_BUSCA_180; } break;
+    case C_BUSCA_180:
+      if(!motorActivado){ mover(2, -DIR_CODO, 200); motorActivado=true; }
+      if(sw_c){ 
+        mover(2,0,0); 
+        setGrados(2, REF_C_180); // SE SETEA A 190.0
+        motorActivado=false; 
+        Serial.println("LISTO. 'c'=Cuad, 'i'=Inf, 'e'=Estr, 'r'=Rosa, 'o'=Circ");
+        target_q1=0; target_q2=180; estadoActual=ESPERANDO_COMANDO; 
+      } break;
+
+    // --- SELECCIÓN ---
+    case ESPERANDO_COMANDO:
+    case MOVIENDO:
+      ejecutarPID();
+      if (Serial.available()) {
+        char cmd = Serial.read();
+        float ix, iy; 
+        
+        if (cmd == 'c') { 
+          Serial.println(">> CUADRADO"); ix=CENTRO_X-(LADO_CUADRADO/2.0); iy=CENTRO_Y+(LADO_CUADRADO/2.0);
+          if(ik(ix,iy,target_q1,target_q2)) { estadoActual=PREPARANDO_FIGURA; figuraPendiente=DIBUJANDO_CUADRADO; }
+        } 
+        else if (cmd == 'i') {
+          Serial.println(">> INFINITO"); if(ik(CENTRO_X,CENTRO_Y,target_q1,target_q2)) { estadoActual=PREPARANDO_FIGURA; figuraPendiente=DIBUJANDO_INFINITO; }
+        }
+        else if (cmd == 'e') {
+          Serial.println(">> ESTRELLA"); if(ik(CENTRO_X+RADIO_ESTRELLA,CENTRO_Y,target_q1,target_q2)) { estadoActual=PREPARANDO_FIGURA; figuraPendiente=DIBUJANDO_ESTRELLA; }
+        }
+        else if (cmd == 'r') {
+          Serial.println(">> ROSA"); if(ik(CENTRO_X+RADIO_ROSA,CENTRO_Y,target_q1,target_q2)) { estadoActual=PREPARANDO_FIGURA; figuraPendiente=DIBUJANDO_ROSA; }
+        }
+        else if (cmd == 'o') {
+          Serial.println(">> CIRCULO"); if(ik(CENTRO_X+RADIO_CIRCULO, CENTRO_Y, target_q1, target_q2)) { estadoActual=PREPARANDO_FIGURA; figuraPendiente=DIBUJANDO_CIRCULO; }
+        }
+        else if (cmd == 's') {
+          while(Serial.available()) Serial.read(); target_q1=leerGrados(1); target_q2=leerGrados(2); estadoActual=ESPERANDO_COMANDO; Serial.println("STOP.");
+        }
+        else if (cmd == 'x') {
+           String input = Serial.readStringUntil('\n'); int idxX=input.indexOf('x'); int idxY=input.indexOf('y');
+           if (idxX!=-1 && idxY!=-1) { float x=input.substring(idxX+1,idxY).toFloat(); float y=input.substring(idxY+1).toFloat();
+             if(ik(x,y,target_q1,target_q2)) estadoActual=MOVIENDO; }
+        }
+      }
+      break;
+
+    // --- TRANSICIÓN ---
+    case PREPARANDO_FIGURA:
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; return;}
+      if(abs(target_q1-leerGrados(1))<1.0 && abs(target_q2-leerGrados(2))<1.0) {
+         t_inicio_dibujo=millis(); estadoActual=figuraPendiente;
+      }
+      break;
+
+    // --- GENERADORES ---
+    case DIBUJANDO_CUADRADO: {
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; target_q1=leerGrados(1); target_q2=leerGrados(2); return;}
+      float t=(millis()-t_inicio_dibujo)/1000.0*VELOCIDAD; float t_c=fmod(t,4.0); float h=LADO_CUADRADO/2.0; float xt,yt;
+      if(t_c<1.0){xt=(CENTRO_X-h)+(LADO_CUADRADO*t_c); yt=CENTRO_Y+h;} else if(t_c<2.0){xt=CENTRO_X+h; yt=(CENTRO_Y+h)-(LADO_CUADRADO*(t_c-1.0));}
+      else if(t_c<3.0){xt=(CENTRO_X+h)-(LADO_CUADRADO*(t_c-2.0)); yt=CENTRO_Y-h;} else{xt=CENTRO_X-h; yt=(CENTRO_Y-h)+(LADO_CUADRADO*(t_c-3.0));}
+      ik(xt,yt,target_q1,target_q2); } break;
+
+    case DIBUJANDO_INFINITO: {
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; target_q1=leerGrados(1); target_q2=leerGrados(2); return;}
+      float t=(millis()-t_inicio_dibujo)/1000.0*VELOCIDAD; float den=1+sin(t)*sin(t);
+      ik(CENTRO_X+(RADIO_INFINITO*cos(t))/den, CENTRO_Y+(RADIO_INFINITO*sin(t)*cos(t))/den, target_q1, target_q2); } break;
+
+    case DIBUJANDO_ESTRELLA: {
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; target_q1=leerGrados(1); target_q2=leerGrados(2); return;}
+      float t=(millis()-t_inicio_dibujo)/1000.0*VELOCIDAD; float tc=fmod(t,5.0); int i=(int)tc; float p=tc-i; 
+      float a1=i*2.51327; float a2=((i+1)%5)*2.51327;
+      float vx1=CENTRO_X+RADIO_ESTRELLA*cos(a1); float vy1=CENTRO_Y+RADIO_ESTRELLA*sin(a1);
+      float vx2=CENTRO_X+RADIO_ESTRELLA*cos(a2); float vy2=CENTRO_Y+RADIO_ESTRELLA*sin(a2);
+      ik(vx1+(vx2-vx1)*p, vy1+(vy2-vy1)*p, target_q1, target_q2); } break;
+
+    case DIBUJANDO_ROSA: {
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; target_q1=leerGrados(1); target_q2=leerGrados(2); return;}
+      float t=(millis()-t_inicio_dibujo)/1000.0*VELOCIDAD; float r=RADIO_ROSA*cos(K_ROSA*t);
+      ik(CENTRO_X+r*cos(t), CENTRO_Y+r*sin(t), target_q1, target_q2); } break;
+
+    case DIBUJANDO_CIRCULO: {
+      ejecutarPID(); if(revisarStop()){estadoActual=ESPERANDO_COMANDO; target_q1=leerGrados(1); target_q2=leerGrados(2); return;}
+      float t=(millis()-t_inicio_dibujo)/1000.0*VELOCIDAD;
+      ik(CENTRO_X+RADIO_CIRCULO*cos(t), CENTRO_Y+RADIO_CIRCULO*sin(t), target_q1, target_q2); } break;
+  }
+}
