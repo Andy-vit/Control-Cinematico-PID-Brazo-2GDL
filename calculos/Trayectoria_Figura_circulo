@@ -1,0 +1,24 @@
+function [x, y] = Trayectoria(t)
+    % Configuración
+    R = 0.04;
+    h = 0.14; % Centro X
+    k = 0.10; % Centro Y
+    frec = 0.2; 
+
+    % TIEMPO DE ESPERA (3 segundos para acomodarse)
+    t_inicio = 3.0;
+
+    if t < t_inicio
+        % Durante los primeros 3 seg, quédate quieto en el punto de inicio
+        % El punto de inicio del círculo (t=0) es: x = R*1 + h = 0.18
+        x = R + h; 
+        y = k;
+    else
+        % Después de 3 seg, empieza a girar
+        t_real = t - t_inicio;
+        x = R * cos(frec * t_real) + h;
+        y = R * sin(frec * t_real) + k;
+    end
+end
+
+// Circulo
